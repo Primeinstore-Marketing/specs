@@ -632,6 +632,8 @@ body{font-family:var(--F);background:var(--bg);color:var(--txt);-webkit-font-smo
   border-radius:8px;color:#fff;font:12px var(--F);outline:none;
   transition:all .15s;
 }
+.nav-search-inp{-webkit-appearance:none;appearance:none}
+.nav-search-inp::-webkit-search-cancel-button{-webkit-appearance:none}
 .nav-search-inp::placeholder{color:rgba(255,255,255,.35)}
 .nav-search-inp:focus{background:rgba(255,255,255,.15);border-color:rgba(255,255,255,.28)}
 
@@ -955,7 +957,7 @@ body{font-family:var(--F);background:var(--bg);color:var(--txt);-webkit-font-smo
         <p style="margin:0 0 16px;font-size:13px;color:var(--txt3)">A Personal Access Token (PAT) is required to upload PDF die lines to the GitHub repository. The token is stored only in your browser.</p>
         <div class="fg" style="margin-bottom:12px">
           <label>GitHub Personal Access Token</label>
-          <input id="gh-pat-inp" type="password" placeholder="ghp_xxxxxxxxxxxx" style="font-family:monospace;font-size:13px"/>
+          <input id="gh-pat-inp" type="password" autocomplete="new-password" data-lpignore="true" placeholder="ghp_xxxxxxxxxxxx" style="font-family:monospace;font-size:13px"/>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <button class="sf-save" style="width:auto;padding:0 20px" onclick="saveGhPat()">Save Token</button>
@@ -1306,7 +1308,9 @@ function pushDataToGitHub(cb) {
 function escH(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 
 function filterNav(value) {
-  var q = value.toLowerCase().trim();
+  var q = (value || '').toLowerCase().trim();
+  // Ignore browser autofill (e.g. a saved email login dropped into the search box)
+  if (q.indexOf('@') !== -1) { var si = document.getElementById('nav-search-inp'); if (si) si.value = ''; q = ''; }
   document.querySelectorAll('#nav .nav-item, #nav .sub-item').forEach(function(el){
     el.style.display = (!q || el.textContent.toLowerCase().indexOf(q)!==-1) ? '' : 'none';
   });
@@ -1325,7 +1329,7 @@ function renderNav() {
   var prevSearch = document.getElementById('nav-search-inp') ? document.getElementById('nav-search-inp').value : '';
   var html = '<div class="nav-search-wrap">';
   html += '<svg class="nav-search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="13" height="13"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>';
-  html += '<input class="nav-search-inp" id="nav-search-inp" type="text" placeholder="Search formats..." oninput="filterNav(this.value)"/>';
+  html += '<input class="nav-search-inp" id="nav-search-inp" type="search" name="nav-format-search" autocomplete="off" autocorrect="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" placeholder="Search formats..." oninput="filterNav(this.value)"/>';
   html += '</div>';
   CATS.slice().sort(function(a,b){ return a.label.localeCompare(b.label); }).forEach(function(cat) {
     var catHasContent = false;
@@ -1844,50 +1848,114 @@ function testGhPat() {
     })
     .catch(function(){ status.textContent = '✗ Network error'; status.style.color='var(--red)'; });
 }
-function ghUploadPdf(file, cb) {
-  var pat = getGhPat();
-  if (!pat) { showToast('No GitHub token — add one in Admin → Settings','err'); cb(null); return; }
-  if (file.size > 900000) { showToast(file.name + ' is too large (' + (file.size/1024/1024).toFixed(1) + 'MB). Max 900KB for PDFs.','err'); cb(null); return; }
-  var filename = file.name.replace(/[^a-zA-Z0-9._-]/g,'_');
-  var path = 'pi-specs-dielines/' + filename;
-  var apiBase = 'https://api.github.com/repos/Primeinstore-Marketing/specs/contents/';
-  var reader = new FileReader();
-  reader.onload = function() {
-    var b64 = reader.result.split(',')[1];
-    // Check if file already exists (need SHA for updates)
-    fetch(apiBase + path, { headers: { Authorization: 'Bearer ' + pat, Accept: 'application/vnd.github+json' } })
-      .then(function(r){ return r.ok ? r.json() : null; })
-      .then(function(existing) {
-        var body = { message: 'Add die line: ' + filename, content: b64 };
-        if (existing && existing.sha) body.sha = existing.sha;
-        return fetch(apiBase + path, {
-          method: 'PUT',
-          headers: { Authorization: 'Bearer ' + pat, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
-        });
-      })
-      .then(function(r){ return r.ok ? r.json() : Promise.reject(r.status); })
-      .then(function(){ cb(filename); })
-      .catch(function(e){ console.error(e); showToast('PDF upload to GitHub failed — check your token','err'); cb(null); });
-  };
-  reader.readAsDataURL(file);
+/* ── Die line PDFs: Git Data API ──────────────────────────────────────
+   The contents API is unusable here: its GET returns no sha for files over
+   1MB, so re-uploading an existing large die line 422s, and one PUT per file
+   means one commit per file — parallel PUTs collide on the branch head.
+   Blobs go to 100MB, and every file in a batch lands in a single commit. */
+var GH_BRANCH = 'main';
+var GH_API = 'https://api.github.com/repos/' + GH_REPO;
+/* jsDelivr (dlView/dlDownload) refuses to serve /gh/ files over 20MB */
+var GH_PDF_MAX = 20 * 1024 * 1024;
+
+function ghFetch(url, method, body) {
+  var o = { method: method || 'GET', headers: { Authorization: 'Bearer ' + getGhPat(), Accept: 'application/vnd.github+json' } };
+  if (body) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(body); }
+  return fetch(url, o).then(function(r) {
+    if (r.ok) return r.json();
+    return r.json().catch(function(){ return {}; }).then(function(j) {
+      var e = new Error(j.message || ('HTTP ' + r.status));
+      e.status = r.status;
+      throw e;
+    });
+  });
 }
-function ghDeletePdf(filename) {
-  var pat = getGhPat();
-  if (!pat || !filename) return;
-  var path = 'pi-specs-dielines/' + filename;
-  var apiBase = 'https://api.github.com/repos/Primeinstore-Marketing/specs/contents/';
-  fetch(apiBase + path, { headers: { Authorization: 'Bearer ' + pat, Accept: 'application/vnd.github+json' } })
-    .then(function(r){ return r.ok ? r.json() : null; })
-    .then(function(existing) {
-      if (!existing || !existing.sha) return;
-      return fetch(apiBase + path, {
-        method: 'DELETE',
-        headers: { Authorization: 'Bearer ' + pat, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: 'Remove die line: ' + filename, sha: existing.sha })
+function ghWhy(e) {
+  if (!e) return '';
+  if (e.local) return ' — ' + e.message;
+  if (e.status === 401 || e.status === 403) return ' — check your token';
+  if (e.status) return ' (' + (e.message || 'error ' + e.status) + ')';
+  return ' — network error';
+}
+function fmtMB(n) { return (n / 1024 / 1024).toFixed(1) + 'MB'; }
+function readFileB64(file) {
+  return new Promise(function(resolve, reject) {
+    var r = new FileReader();
+    r.onload = function(){ resolve(r.result.split(',')[1]); };
+    r.onerror = function(){ var e = new Error('could not be read'); e.local = true; reject(e); };
+    r.readAsDataURL(file);
+  });
+}
+
+/* Uploads every PDF as a blob, then lands them all in ONE commit.
+   cb receives the array of filenames that made it in. */
+function ghCommitPdfs(files, cb) {
+  if (!getGhPat()) { showToast('No GitHub token — add one in Admin → Settings','err'); cb([]); return; }
+  var queue = [];
+  files.forEach(function(f) {
+    if (f.size > GH_PDF_MAX) {
+      showToast(f.name + ' is ' + fmtMB(f.size) + ' — max ' + (GH_PDF_MAX / 1024 / 1024) + 'MB (CDN limit)','err');
+      return;
+    }
+    queue.push({ file: f, name: f.name.replace(/[^a-zA-Z0-9._-]/g,'_') });
+  });
+  if (!queue.length) { cb([]); return; }
+
+  var entries = [], i = 0;
+
+  var commit = function(tries) {
+    var names = entries.map(function(e){ return e.path.split('/').pop(); });
+    var shown = names.slice(0, 5).join(', ') + (names.length > 5 ? ' +' + (names.length - 5) + ' more' : '');
+    var msg = (names.length > 1 ? 'Add die lines: ' : 'Add die line: ') + shown;
+    var headSha;
+    if (names.length > 1) showToast('Committing ' + names.length + ' die lines…','ok');
+    ghFetch(GH_API + '/git/ref/heads/' + GH_BRANCH)
+      .then(function(ref){ headSha = ref.object.sha; return ghFetch(GH_API + '/git/commits/' + headSha); })
+      .then(function(c){ return ghFetch(GH_API + '/git/trees', 'POST', { base_tree: c.tree.sha, tree: entries }); })
+      .then(function(t){ return ghFetch(GH_API + '/git/commits', 'POST', { message: msg, tree: t.sha, parents: [headSha] }); })
+      .then(function(c){ return ghFetch(GH_API + '/git/refs/heads/' + GH_BRANCH, 'PATCH', { sha: c.sha }); })
+      .then(function(){ cb(names); })
+      .catch(function(e) {
+        /* another commit landed on the branch while we were building ours */
+        if ((e.status === 409 || e.status === 422) && tries < 4) {
+          setTimeout(function(){ commit(tries + 1); }, 600 * (tries + 1));
+          return;
+        }
+        showToast('Die line commit failed' + ghWhy(e),'err');
+        cb([]);
       });
-    })
-    .catch(function(){});
+  };
+
+  var next = function() {
+    if (i >= queue.length) {
+      if (entries.length) commit(0); else cb([]);
+      return;
+    }
+    var item = queue[i++];
+    showToast('Uploading ' + i + ' of ' + queue.length + ': ' + item.name + ' (' + fmtMB(item.file.size) + ')','ok');
+    readFileB64(item.file)
+      .then(function(b64){ return ghFetch(GH_API + '/git/blobs', 'POST', { content: b64, encoding: 'base64' }); })
+      .then(function(blob) {
+        entries.push({ path: 'pi-specs-dielines/' + item.name, mode: '100644', type: 'blob', sha: blob.sha });
+        next();
+      })
+      .catch(function(e){ showToast('Upload failed: ' + item.name + ghWhy(e),'err'); next(); });
+  };
+  next();
+}
+
+/* Deletes via the same tree path — a contents-API DELETE needs a sha the
+   API will not hand back for files over 1MB. */
+function ghDeletePdf(filename) {
+  if (!getGhPat() || !filename) return;
+  var entry = { path: 'pi-specs-dielines/' + filename, mode: '100644', type: 'blob', sha: null };
+  var headSha;
+  ghFetch(GH_API + '/git/ref/heads/' + GH_BRANCH)
+    .then(function(ref){ headSha = ref.object.sha; return ghFetch(GH_API + '/git/commits/' + headSha); })
+    .then(function(c){ return ghFetch(GH_API + '/git/trees', 'POST', { base_tree: c.tree.sha, tree: [entry] }); })
+    .then(function(t){ return ghFetch(GH_API + '/git/commits', 'POST', { message: 'Remove die line: ' + filename, tree: t.sha, parents: [headSha] }); })
+    .then(function(c){ return ghFetch(GH_API + '/git/refs/heads/' + GH_BRANCH, 'PATCH', { sha: c.sha }); })
+    .catch(function(e){ console.error('Die line delete failed', filename, e); });
 }
 
 function ghUploadImage(file, cb) {
@@ -2350,22 +2418,30 @@ function sfImgDrop(event) {
   r.readAsDataURL(sfImgFile);
 }
 
+function isPdfFile(f) {
+  return f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '');
+}
 function sfPdfPick(input) {
   if (!input.files || !input.files.length) return;
+  var added = 0;
   Array.from(input.files).forEach(function(f) {
-    if (f.type === 'application/pdf') sfPdfFiles.push(f);
+    if (isPdfFile(f)) { sfPdfFiles.push(f); added++; }
+    else showToast(f.name + ' is not a PDF','err');
   });
   input.value = '';
   renderSfPdfList();
+  if (added > 1) showToast(added + ' die lines added','ok');
 }
 function sfPdfDrop(event) {
   event.preventDefault();
   document.getElementById('sf-pdf-zone').classList.remove('drag');
+  var added = 0;
   Array.from(event.dataTransfer.files).forEach(function(f) {
-    if (f.type === 'application/pdf') sfPdfFiles.push(f);
+    if (isPdfFile(f)) { sfPdfFiles.push(f); added++; }
     else showToast(f.name + ' is not a PDF','err');
   });
   renderSfPdfList();
+  if (added > 1) showToast(added + ' die lines added','ok');
 }
 function renderSfPdfList() {
   var el = document.getElementById('sf-pdf-list');
@@ -2440,10 +2516,10 @@ function saveSpecForm() {
     showToast('Uploading to GitHub…','ok');
     var savedImg = null, uploadedPdfs = [], pending = 0;
     var done = function() { if (--pending === 0) doSave(uploadedPdfs, savedImg); };
-    pdfFilesToUpload.forEach(function(f) {
+    if (pdfFilesToUpload.length) {
       pending++;
-      ghUploadPdf(f, function(fname){ if (fname) uploadedPdfs.push(fname); done(); });
-    });
+      ghCommitPdfs(pdfFilesToUpload, function(names){ uploadedPdfs = names; done(); });
+    }
     if (imgFile) { pending++; ghUploadImage(imgFile, function(f){ savedImg=f; done(); }); }
   } else {
     doSave([], null);
